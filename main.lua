@@ -9,6 +9,9 @@ local TOOL_MAX = 1800
 local WAIT_TOOL_MS = 12000
 
 local active = nil -- { id = "...", timer = <id>, started = <ms>, source = "command"|"tool", failures = 0 }
+local in_dialog = false -- идёт ли сейчас разговор с ассистентом (события dialog.*)
+local pending_say = nil -- { text = "...", expires = <ms> } — ответ, который ждёт конца разговора
+local PENDING_SAY_TTL_MS = 120000
 
 local function trim(s)
   return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
@@ -142,12 +145,27 @@ local function clean_for_voice(text, max_chars)
   return head .. "…"
 end
 
+-- Сказать текст голосом. Если сейчас идёт разговор с ассистентом, ядро молча
+-- пропускает jarvis.say («не перебиваем разговор»), поэтому запоминаем текст
+-- и скажем его, когда разговор закончится (событие dialog.ended).
+local function say_when_possible(text)
+  local t = trim(text)
+  if t == "" then return end
+  if in_dialog then
+    pending_say = { text = t, expires = jarvis.now() + PENDING_SAY_TTL_MS }
+    pcall(jarvis.log, "OpenCode: ответ готов, скажу после окончания разговора")
+    return
+  end
+  pending_say = nil
+  pcall(jarvis.say, t)
+end
+
 local function speak_answer(answer)
   local text = clean_for_voice(answer, VOICE_MAX)
   if text == "" then
     text = "Опенкод ответил, но в ответе только код или разметка. Лучше посмотреть на компьютере."
   end
-  pcall(jarvis.say, text)
+  say_when_possible(text)
 end
 
 local function stop_polling()
@@ -177,7 +195,7 @@ local function start_polling(id, source)
     if jarvis.now() - active.started > MAX_WAIT_MS then
       stop_polling()
       jarvis.status("Готов")
-      pcall(jarvis.say, "Опенкод слишком долго не отвечает. Запрос отменён.")
+      say_when_possible("Опенкод слишком долго не отвечает. Запрос отменён.")
       return
     end
     local data = result(job_id)
@@ -187,7 +205,7 @@ local function start_polling(id, source)
       if active.failures >= 5 then
         stop_polling()
         jarvis.status("Готов")
-        pcall(jarvis.say, "Потерял связь с сервисом Опенкода на компьютере.")
+        say_when_possible("Потерял связь с сервисом Опенкода на компьютере.")
         return
       end
       next_poll(POLL_MS)
@@ -206,11 +224,11 @@ local function start_polling(id, source)
     elseif st == "error" then
       local msg = clean_for_voice(data.error or "неизвестная ошибка", 300)
       if msg == "" then msg = "неизвестная ошибка" end
-      pcall(jarvis.say, "Опенкод не смог ответить: " .. msg)
+      say_when_possible("Опенкод не смог ответить: " .. msg)
     elseif st == "cancelled" then
-      pcall(jarvis.say, "Запрос к Опенкоду отменён.")
+      say_when_possible("Запрос к Опенкоду отменён.")
     else
-      pcall(jarvis.say, "Опенкод вернул неожиданный ответ.")
+      say_when_possible("Опенкод вернул неожиданный ответ.")
     end
   end
 
@@ -223,6 +241,7 @@ local function submit(text, opts)
   if prompt == "" then return nil, "пустой запрос" end
   if not configured() then return nil, "не указан адрес или токен сервиса на ПК" end
   stop_polling()
+  pending_say = nil
   local data, err = ask(prompt, opts.new_session == true)
   if not data then return nil, tostring(err) end
   if not data.id then return nil, "сервис не вернул номер запроса" end
@@ -243,6 +262,7 @@ end
 
 local function cancel_request()
   stop_polling()
+  pending_say = nil
   local data, err = cancel_remote()
   if not data then
     return "Не удалось связаться с сервисом Опенкода: " .. tostring(err)
@@ -255,6 +275,7 @@ end
 
 local function reset_chat()
   stop_polling()
+  pending_say = nil
   local data, err = reset_remote()
   if not data then
     return "Не удалось связаться с сервисом Опенкода: " .. tostring(err)
@@ -509,17 +530,39 @@ local function update_status()
   jarvis.status(configured() and "Готов" or "Укажите адрес и токен сервиса на ПК")
 end
 
+local function on_event(ev)
+  if type(ev) ~= "table" then return end
+  local ty = tostring(ev.type or "")
+  if ty == "dialog.ended" then
+    in_dialog = false
+    if pending_say then
+      local p = pending_say
+      pending_say = nil
+      if p.text and p.text ~= "" and jarvis.now() <= (p.expires or 0) then
+        pcall(jarvis.say, p.text)
+      end
+    end
+  elseif ty == "dialog.listening" or ty == "dialog.thinking" or ty == "dialog.speaking_start" then
+    in_dialog = true
+  end
+end
+
 return {
   init = function()
+    in_dialog = false
+    pending_say = nil
     update_status()
   end,
 
   configure = function(settings)
     stop_polling()
+    pending_say = nil
     update_status()
   end,
 
   command = command,
+
+  on_event = on_event,
 
   tools = {
     {
