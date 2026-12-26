@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 # Установка сервиса jarvis-opencode-bridge на Windows:
 #  - находит opencode-cli.exe;
 #  - создаёт config.json со случайным токеном (если его ещё нет);

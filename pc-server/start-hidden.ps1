@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $script = Join-Path $PSScriptRoot 'server.js'
 $node = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
 if (-not $node) { throw 'node.exe не найден. Установите Node.js LTS: https://nodejs.org/' }
