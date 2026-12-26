@@ -473,8 +473,6 @@ end
 local function command(text)
   local t = norm(text)
   if t == "" then return nil end
-  -- Распознавание речи часто слышит «опенкод» как «опенкол» / «опен кол» — приводим к каноническому виду.
-  t = t:gsub("опенкол", "опенкод"):gsub("опен кол", "опен код")
   if STATUS_PHRASES[t] then return status() end
   if CANCEL_PHRASES[t] then return cancel_request() end
   if RESET_PHRASES[t] then return reset_chat() end
