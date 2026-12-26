@@ -1,0 +1,34 @@
+{
+  "id": "opencode",
+  "name": "OpenCode",
+  "version": "1.0.0",
+  "description": "Голосовая связь колонки с OpenCode на компьютере: спросите Опенкод голосом и услышьте ответ. Сначала запустите сервер на ПК: в папке pc-server репозитория выполните powershell -ExecutionPolicy Bypass -File install.ps1 (Windows, Node.js 18+, установленный OpenCode CLI). Скрипт создаст config.json и автозагрузку и напечатает адрес и токен — вставьте их в настройки ниже.",
+  "author": "vvqe",
+  "homepage": "https://github.com/vvqe/yajarvis-plugin-opencode",
+  "kind": "lua",
+  "main": "main.lua",
+  "api": 1,
+  "category": "dev",
+  "icon": "icon.svg",
+  "provides": ["commands", "tools"],
+  "permissions": ["network", "commands", "tools", "timers", "say"],
+  "network_allow": ["192.168.0.0/24"],
+  "min_core": "0.11.2",
+  "settings": [
+    {
+      "key": "pc_url",
+      "label": "Адрес сервиса на ПК",
+      "type": "text",
+      "default": "http://192.168.0.135:8766",
+      "required": true,
+      "hint": "Адрес из вывода install.ps1 («Адрес сервиса»), например http://192.168.0.135:8766 — без слэша в конце"
+    },
+    {
+      "key": "token",
+      "label": "Токен доступа",
+      "type": "password",
+      "required": true,
+      "hint": "Токен из вывода install.ps1 («Токен доступа») или поле token в pc-server/config.json на ПК"
+    }
+  ]
+}

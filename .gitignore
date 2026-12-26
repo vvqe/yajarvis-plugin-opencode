@@ -1,0 +1,11 @@
+# Локальные данные сервиса на ПК
+pc-server/config.json
+pc-server/server.pid
+pc-server/logs/
+pc-server/workspace/
+
+# Служебные файлы
+*.zip
+node_modules/
+.DS_Store
+Thumbs.db

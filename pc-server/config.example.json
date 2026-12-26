@@ -1,0 +1,14 @@
+{
+  "port": 8766,
+  "token": "replace-with-random-hex-token-from-install.ps1",
+  "allowCidr": "192.168.0.0/24",
+  "opencodePath": "C:\\Users\\<user>\\AppData\\Local\\Programs\\OpenCode Rune\\opencode-cli.exe",
+  "workspace": "",
+  "model": "",
+  "agent": "",
+  "autoApprove": false,
+  "timeoutSec": 180,
+  "maxAnswerChars": 4000,
+  "continueSession": true,
+  "title": "YaJarvis голос"
+}
