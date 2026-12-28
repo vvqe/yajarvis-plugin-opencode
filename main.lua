@@ -1,14 +1,16 @@
--- OpenCode: голосовая связь колонки YaJarvis с OpenCode на ПК.
--- Связка с сервисом jarvis-opencode-bridge на ПК (Node.js, порт 8766, токен в заголовке X-Token).
+-- OpenCode: голосовая связь колонки YaJarvis с OpenCode на компьютерах в локальной сети.
+-- Связка с сервисом jarvis-opencode-bridge на каждом ПК (Node.js, порт 8766, токен в заголовке X-Token).
 -- Голосовые команды работают без LLM; для LLM-режима есть инструмент opencode_ask.
 
+local DEFAULT_PORT = 8766
+local LEGACY_URL = "http://192.168.0.135:8766"
 local POLL_MS = 700
 local MAX_WAIT_MS = 300000
 local VOICE_MAX = 560
 local TOOL_MAX = 1800
 local WAIT_TOOL_MS = 12000
 
-local active = nil -- { id = "...", timer = <id>, started = <ms>, source = "command"|"tool", failures = 0 }
+local active = nil -- { id = "...", target = {...}, multiple = <bool>, timer = <id>, started = <ms>, source = "command"|"tool", failures = 0 }
 local in_dialog = false -- идёт ли сейчас разговор с ассистентом (события dialog.*)
 local pending_say = nil -- { text = "...", expires = <ms> } — ответ, который ждёт конца разговора
 local PENDING_SAY_TTL_MS = 120000
@@ -26,31 +28,133 @@ local function norm(text)
   return trim(t)
 end
 
-local function base_url()
-  local u = trim(jarvis.settings.pc_url)
-  u = u:gsub("/+$", "")
-  if u == "" then u = "http://192.168.0.135:8766" end
-  return u
+-- Приводит значение поля «IP» к URL: «192.168.0.135» → «http://192.168.0.135:8766».
+-- Понимает «IP», «IP:порт», «http://IP:порт», имя хоста и «*.local».
+local function make_url(raw)
+  local u = trim(raw)
+  if u == "" then return "" end
+  if u:match("^[%a][%w+.-]*://") and not u:match("^[Hh][Tt][Tt][Pp][Ss]?://") then
+    return ""
+  end
+  if not u:match("^[Hh][Tt][Tt][Pp][Ss]?://") then u = "http://" .. u end
+  local scheme, rest = u:match("^([%a][%w+.-]*)://(.*)$")
+  if not scheme then return "" end
+  scheme = scheme:lower()
+  if scheme ~= "http" and scheme ~= "https" then return "" end
+  rest = rest:gsub("/+$", "")
+  local authority, path = rest:match("^([^/]*)(.*)$")
+  if not authority or authority == "" then return "" end
+  local host, port
+  if authority:sub(1, 1) == "[" then
+    host, port = authority:match("^(%[.-%])%:?(%d*)$")
+  else
+    host, port = authority:match("^([^:]+)%:?(%d*)$")
+  end
+  if not host or host == "" then return "" end
+  if port == "" then port = tostring(DEFAULT_PORT) end
+  return scheme .. "://" .. host .. ":" .. port .. (path or "")
 end
 
-local function token()
-  return trim(jarvis.settings.token)
+-- Список компьютеров из настроек. Старые настройки одного ПК (pc_url + token)
+-- продолжают работать, пока список компьютеров ни разу не сохраняли.
+local function parse_computers()
+  local s = jarvis.settings or {}
+  local out = {}
+  local raw = s.computers
+  if type(raw) == "table" then
+    for _, item in ipairs(raw) do
+      if type(item) == "table" then
+        local ip = trim(item.ip)
+        local url = make_url(ip)
+        local tok = trim(item.token)
+        if url ~= "" and tok ~= "" then
+          local name = trim(item.name)
+          if name == "" then name = ip end
+          out[#out + 1] = { name = name, url = url, token = tok }
+        end
+      end
+    end
+    return out
+  end
+  local tok = trim(s.token)
+  if tok ~= "" then
+    local url = make_url(s.pc_url)
+    if url == "" then url = LEGACY_URL end
+    out[1] = { name = "Компьютер", url = url, token = tok }
+  end
+  return out
 end
 
-local function configured()
-  return base_url() ~= "" and token() ~= ""
+local function need_config()
+  return "Не настроен ни один компьютер. Добавьте компьютер в настройках плагина."
+end
+
+local function list_names(list)
+  local names = {}
+  for _, c in ipairs(list) do names[#names + 1] = "«" .. c.name .. "»" end
+  return table.concat(names, ", ")
+end
+
+-- Основа имени без последней буквы: «Кухня» → «кухн» (чтобы понимать «на кухне»).
+local function name_stem(n)
+  local len = utf8.len(n)
+  if not len or len < 5 then return nil end
+  local cut = utf8.offset(n, len)
+  if not cut or cut <= 1 then return nil end
+  local stem = n:sub(1, cut - 1)
+  if (utf8.len(stem) or 0) < 4 then return nil end
+  return stem
+end
+
+local function match_computer(t, list)
+  local best, best_len = nil, -1
+  for _, c in ipairs(list) do
+    local n = norm(c.name)
+    if n ~= "" then
+      local hit = t:find(n, 1, true) ~= nil
+      if not hit then
+        local stem = name_stem(n)
+        if stem then hit = t:find(stem, 1, true) ~= nil end
+      end
+      if hit then
+        local l = utf8.len(n) or #n
+        if l > best_len then best, best_len = c, l end
+      end
+    end
+  end
+  return best
+end
+
+local function find_by_name(list, name)
+  local want = norm(name)
+  if want == "" then return nil end
+  for _, c in ipairs(list) do
+    if norm(c.name) == want then return c end
+  end
+  for _, c in ipairs(list) do
+    local n = norm(c.name)
+    if n ~= "" and (utf8.len(n) or 0) >= 3 and (want:find(n, 1, true) or n:find(want, 1, true)) then
+      return c
+    end
+  end
+  return nil
+end
+
+local function on_phrase(target, multiple)
+  if multiple and target then return " на компьютере «" .. target.name .. "»" end
+  return ""
 end
 
 -- Вызов сервиса на ПК. Возвращает (data, nil) или (nil, error_text).
-local function call(action, method, body, timeout_ms)
-  if not configured() then
+local function call(target, action, method, body, timeout_ms)
+  if type(target) ~= "table" or trim(target.url) == "" or trim(target.token) == "" then
     return nil, "не указан адрес или токен сервиса на ПК"
   end
-  local url = base_url() .. "/" .. action
+  local url = target.url .. "/" .. action
   local opts = {
     method = method or "GET",
     headers = {
-      ["X-Token"] = token(),
+      ["X-Token"] = target.token,
       ["Accept"] = "application/json",
     },
     timeout_ms = timeout_ms or 5000,
@@ -73,36 +177,36 @@ local function call(action, method, body, timeout_ms)
   end
   local msg = nil
   if type(data) == "table" and data.error then msg = tostring(data.error) end
-  local status = type(resp) == "table" and resp.status or "?"
-  return nil, msg or ("HTTP " .. tostring(status))
+  local status_code = type(resp) == "table" and resp.status or "?"
+  return nil, msg or ("HTTP " .. tostring(status_code))
 end
 
-local function ping()
-  return call("ping", "GET", nil, 4000)
+local function ping(target)
+  return call(target, "ping", "GET", nil, 4000)
 end
 
-local function ask(text, new_session)
-  return call("ask", "POST", { text = text, new_session = new_session == true }, 5000)
+local function ask(target, text, new_session)
+  return call(target, "ask", "POST", { text = text, new_session = new_session == true }, 5000)
 end
 
-local function result(id)
-  return call("result?id=" .. jarvis.urlencode(id), "GET", nil, 5000)
+local function result(target, id)
+  return call(target, "result?id=" .. jarvis.urlencode(id), "GET", nil, 5000)
 end
 
-local function wait_result(id, timeout_ms)
-  return call("wait?id=" .. jarvis.urlencode(id) .. "&timeout_ms=" .. tostring(timeout_ms), "GET", nil, timeout_ms + 3000)
+local function wait_result(target, id, timeout_ms)
+  return call(target, "wait?id=" .. jarvis.urlencode(id) .. "&timeout_ms=" .. tostring(timeout_ms), "GET", nil, timeout_ms + 3000)
 end
 
-local function cancel_remote()
-  return call("cancel", "POST", {}, 4000)
+local function cancel_remote(target)
+  return call(target, "cancel", "POST", {}, 4000)
 end
 
-local function reset_remote()
-  return call("reset", "POST", {}, 4000)
+local function reset_remote(target)
+  return call(target, "reset", "POST", {}, 4000)
 end
 
-local function last_remote()
-  return call("last", "GET", nil, 4000)
+local function last_remote(target)
+  return call(target, "last", "GET", nil, 4000)
 end
 
 -- Убирает Markdown/код и обрезает текст до max_chars символов UTF-8.
@@ -175,9 +279,9 @@ local function stop_polling()
   active = nil
 end
 
-local function start_polling(id, source)
+local function start_polling(id, target, source)
   stop_polling()
-  active = { id = id, started = jarvis.now(), source = source or "command", failures = 0 }
+  active = { id = id, target = target, multiple = #parse_computers() > 1, started = jarvis.now(), source = source or "command", failures = 0 }
   jarvis.status("Думает…")
 
   local poll_once
@@ -192,20 +296,23 @@ local function start_polling(id, source)
 
   poll_once = function(job_id)
     if not active or active.id ~= job_id then return end
+    local target_now = active.target
+    local multiple_now = active.multiple
+    local on = on_phrase(target_now, multiple_now)
     if jarvis.now() - active.started > MAX_WAIT_MS then
       stop_polling()
       jarvis.status("Готов")
-      say_when_possible("Опенкод слишком долго не отвечает. Запрос отменён.")
+      say_when_possible("Опенкод" .. on .. " слишком долго не отвечает. Запрос отменён.")
       return
     end
-    local data = result(job_id)
+    local data = result(target_now, job_id)
     if not active or active.id ~= job_id then return end
     if not data then
       active.failures = (active.failures or 0) + 1
       if active.failures >= 5 then
         stop_polling()
         jarvis.status("Готов")
-        say_when_possible("Потерял связь с сервисом Опенкода на компьютере.")
+        say_when_possible("Потерял связь с сервисом Опенкода" .. on .. ".")
         return
       end
       next_poll(POLL_MS)
@@ -224,76 +331,80 @@ local function start_polling(id, source)
     elseif st == "error" then
       local msg = clean_for_voice(data.error or "неизвестная ошибка", 300)
       if msg == "" then msg = "неизвестная ошибка" end
-      say_when_possible("Опенкод не смог ответить: " .. msg)
+      say_when_possible("Опенкод" .. on .. " не смог ответить: " .. msg)
     elseif st == "cancelled" then
-      say_when_possible("Запрос к Опенкоду отменён.")
+      say_when_possible("Запрос к Опенкоду" .. on .. " отменён.")
     else
-      say_when_possible("Опенкод вернул неожиданный ответ.")
+      say_when_possible("Опенкод" .. on .. " вернул неожиданный ответ.")
     end
   end
 
   next_poll(POLL_MS)
 end
 
-local function submit(text, opts)
+local function submit(text, target, opts)
   opts = opts or {}
   local prompt = trim(text)
   if prompt == "" then return nil, "пустой запрос" end
-  if not configured() then return nil, "не указан адрес или токен сервиса на ПК" end
+  if not target then return nil, "не указан адрес или токен сервиса на ПК" end
   stop_polling()
   pending_say = nil
-  local data, err = ask(prompt, opts.new_session == true)
+  local data, err = ask(target, prompt, opts.new_session == true)
   if not data then return nil, tostring(err) end
   if not data.id then return nil, "сервис не вернул номер запроса" end
-  start_polling(data.id, opts.source)
+  start_polling(data.id, target, opts.source)
   return data.id, nil
 end
 
-local function status()
-  local data, err = ping()
+local function status_one(target, multiple)
+  local data, err = ping(target)
+  local on = on_phrase(target, multiple)
   if not data then
-    return "Опенкод не отвечает: " .. tostring(err)
+    return "Опенкод" .. on .. " не отвечает: " .. tostring(err)
   end
   if data.busy then
-    return "Опенкод на связи и сейчас думает над запросом."
+    return "Опенкод" .. on .. " на связи и сейчас думает над запросом."
   end
-  return "Опенкод на связи."
+  return "Опенкод" .. on .. " на связи."
 end
 
-local function cancel_request()
+local function cancel_request(target, multiple)
+  local on = on_phrase(target, multiple)
   stop_polling()
   pending_say = nil
-  local data, err = cancel_remote()
+  local data, err = cancel_remote(target)
   if not data then
-    return "Не удалось связаться с сервисом Опенкода: " .. tostring(err)
+    return "Не удалось связаться с сервисом Опенкода" .. on .. ": " .. tostring(err)
   end
   if data.cancelled then
-    return "Отменил запрос к Опенкоду."
+    return "Отменил запрос к Опенкоду" .. on .. "."
   end
-  return "Сейчас нет активных запросов к Опенкоду."
+  return "Сейчас нет активных запросов к Опенкоду" .. on .. "."
 end
 
-local function reset_chat()
+local function reset_chat(target, multiple)
+  local on = on_phrase(target, multiple)
   stop_polling()
   pending_say = nil
-  local data, err = reset_remote()
+  local data, err = reset_remote(target)
   if not data then
-    return "Не удалось связаться с сервисом Опенкода: " .. tostring(err)
+    return "Не удалось связаться с сервисом Опенкода" .. on .. ": " .. tostring(err)
   end
-  return "Начал новый разговор с Опенкодом."
+  return "Начал новый разговор с Опенкодом" .. on .. "."
 end
 
-local function last_answer()
-  local data, err = last_remote()
+local function last_answer(target, multiple)
+  local on = on_phrase(target, multiple)
+  local data, err = last_remote(target)
   if not data then
-    return "Не удалось связаться с сервисом Опенкода: " .. tostring(err)
+    return "Не удалось связаться с сервисом Опенкода" .. on .. ": " .. tostring(err)
   end
   local st = tostring(data.status or "")
   if st == "none" or st == "idle" or st == "" then
-    return "Опенкод ещё ничего не отвечал."
+    return "Опенкод" .. on .. " ещё ничего не отвечал."
   end
   if st == "pending" or st == "queued" then
-    return "Опенкод ещё думает над запросом."
+    return "Опенкод" .. on .. " ещё думает над запросом."
   end
   if st == "done" then
     local text = clean_for_voice(data.answer, VOICE_MAX)
@@ -305,12 +416,12 @@ local function last_answer()
   if st == "error" then
     local msg = clean_for_voice(data.error or "неизвестная ошибка", 300)
     if msg == "" then msg = "неизвестная ошибка" end
-    return "Последний запрос к Опенкоду завершился ошибкой: " .. msg
+    return "Последний запрос к Опенкоду" .. on .. " завершился ошибкой: " .. msg
   end
   if st == "cancelled" then
-    return "Последний запрос к Опенкоду был отменён."
+    return "Последний запрос к Опенкоду" .. on .. " был отменён."
   end
-  return "Опенкод ещё ничего не отвечал."
+  return "Опенкод" .. on .. " ещё ничего не отвечал."
 end
 
 local STATUS_PHRASES = {
@@ -470,23 +581,152 @@ local function match_trigger(t)
   return false, nil
 end
 
+-- «Робот, опенкод, ...» → «опенкод, ...»: имя компьютера в начале фразы.
+local function strip_leading_name(t, target)
+  local n = norm(target.name)
+  if n == "" then return nil end
+  if t == n then return "" end
+  if t:sub(1, #n + 1) == n .. " " then
+    return trim(t:sub(#n + 2))
+  end
+  return nil
+end
+
+-- Убирает из начала вопроса «на роботе » / «у робота », если компьютер выбран по имени.
+local function strip_question_target(q, target)
+  local n = norm(target.name)
+  if n == "" then return q end
+  if q == n then return "" end
+  if q:sub(1, #n + 1) == n .. " " then
+    return trim(q:sub(#n + 2))
+  end
+  local stems = { n }
+  local stem = name_stem(n)
+  if stem then stems[#stems + 1] = stem end
+  for _, s in ipairs(stems) do
+    for _, prep in ipairs({ "на ", "у ", "для ", "с " }) do
+      local prefix = prep .. s
+      if q:sub(1, #prefix) == prefix then
+        local rest = q:sub(#prefix + 1)
+        local space = rest:find(" ", 1, true)
+        if s == n and (rest == "" or rest:sub(1, 1) == " ") then
+          return trim(rest)
+        end
+        local ending = rest:sub(1, (space or (#rest + 1)) - 1)
+        if (utf8.len(ending) or 99) <= 4 then
+          if space then return trim(rest:sub(space + 1)) end
+          return ""
+        end
+      end
+    end
+  end
+  return q
+end
+
+-- Убирает из фразы слово с именем компьютера: «статус опенкода робот» → «статус опенкода».
+local function without_computer(t, target)
+  local n = norm(target.name)
+  if n == "" then return t end
+  local stem = name_stem(n)
+  local words = {}
+  local dropped = false
+  for w in t:gmatch("%S+") do
+    local drop = (w == n)
+    if not drop and stem and w:sub(1, #stem) == stem then drop = true end
+    if drop then dropped = true else words[#words + 1] = w end
+  end
+  local joined = dropped and trim(table.concat(words, " ")) or t
+  if joined == t then
+    local i, j = t:find(n, 1, true)
+    if i then
+      joined = trim((t:sub(1, i - 1) .. " " .. t:sub(j + 1)):gsub("%s+", " "))
+    end
+  end
+  -- «статус опенкода на роботе» → «статус опенкода»: убираем предлог, оставшийся без имени.
+  for _, prep in ipairs({ "на", "у", "для", "с", "в", "во", "про" }) do
+    joined = joined:gsub("^" .. prep .. "%s+", "")
+    joined = joined:gsub("%s+" .. prep .. "$", "")
+  end
+  return trim(joined)
+end
+
+-- Компьютер для команды: названный в фразе, иначе единственный; при нескольких
+-- без имени — просим назвать компьютер.
+local function pick_target(list, matched)
+  if matched then return matched end
+  if #list == 1 then return list[1] end
+  if #list == 0 then return nil, need_config() end
+  return nil, "На каком компьютере? Доступны: " .. list_names(list) .. ". Назовите компьютер в начале фразы, например: «" .. list[1].name .. ", опенкод, ваш вопрос»."
+end
+
 local function command(text)
   local t = norm(text)
   if t == "" then return nil end
-  if STATUS_PHRASES[t] then return status() end
-  if CANCEL_PHRASES[t] then return cancel_request() end
-  if RESET_PHRASES[t] then return reset_chat() end
-  if LAST_PHRASES[t] then return last_answer() end
-  local matched, q = match_trigger(t)
+  local list = parse_computers()
+  local multiple = #list > 1
+  local matched = match_computer(t, list)
+  local t_cmd = t
   if matched then
+    local stripped = strip_leading_name(t, matched)
+    if stripped then t_cmd = stripped end
+  end
+  local t_bare = matched and without_computer(t, matched) or t
+
+  if STATUS_PHRASES[t_cmd] or STATUS_PHRASES[t_bare] then
+    if #list == 0 then return need_config() end
+    if matched then return status_one(matched, multiple) end
+    if #list == 1 then return status_one(list[1], false) end
+    local parts = {}
+    for _, c in ipairs(list) do parts[#parts + 1] = status_one(c, true) end
+    return table.concat(parts, " ")
+  end
+
+  if CANCEL_PHRASES[t_cmd] or CANCEL_PHRASES[t_bare] then
+    if #list == 0 then return need_config() end
+    local target = matched or (active and active.target) or (#list == 1 and list[1] or nil)
+    if target then return cancel_request(target, multiple) end
+    local parts = {}
+    for _, c in ipairs(list) do parts[#parts + 1] = cancel_request(c, true) end
+    return table.concat(parts, " ")
+  end
+
+  if RESET_PHRASES[t_cmd] or RESET_PHRASES[t_bare] then
+    if #list == 0 then return need_config() end
+    local target, why = pick_target(list, matched)
+    if not target then return why end
+    return reset_chat(target, multiple)
+  end
+
+  if LAST_PHRASES[t_cmd] or LAST_PHRASES[t_bare] then
+    if #list == 0 then return need_config() end
+    local target, why = pick_target(list, matched)
+    if not target then return why end
+    return last_answer(target, multiple)
+  end
+
+  local hit_trigger, q = match_trigger(t_cmd)
+  if not hit_trigger and t_bare ~= t_cmd then
+    hit_trigger, q = match_trigger(t_bare)
+  end
+  if hit_trigger then
     if q == "" then
       return "Слушаю. Скажите: Опенкод, ваш вопрос."
     end
-    local id, err = submit(q, { source = "command" })
+    if #list == 0 then
+      return "Не удалось передать запрос Опенкоду: не настроен ни один компьютер. Добавьте компьютер в настройках плагина."
+    end
+    local target, why = pick_target(list, matched)
+    if not target then return why end
+    q = strip_question_target(q, target)
+    if q == "" then
+      return "Слушаю. Скажите: Опенкод, ваш вопрос."
+    end
+    local id, err = submit(q, target, { source = "command" })
     if not id then
       return "Не удалось передать запрос Опенкоду: " .. tostring(err)
     end
-    return "Передал вопрос Опенкоду. Отвечу, когда будет готово."
+    local on = on_phrase(target, multiple)
+    return "Передал вопрос Опенкоду" .. on .. ". Отвечу, когда будет готово."
   end
   return nil
 end
@@ -495,11 +735,26 @@ local function tool_opencode_ask(args)
   local a = type(args) == "table" and args or {}
   local prompt = trim(a.prompt or "")
   if prompt == "" then return "Пустой запрос." end
-  local id, err = submit(prompt, { source = "tool", new_session = a.new_session == true })
+  local list = parse_computers()
+  local multiple = #list > 1
+  if #list == 0 then return need_config() end
+  local target = nil
+  local explicit = trim(a.computer)
+  if explicit ~= "" then
+    target = find_by_name(list, explicit)
+    if not target then
+      return "Компьютер «" .. explicit .. "» не найден. Доступны: " .. list_names(list) .. "."
+    end
+  elseif #list == 1 then
+    target = list[1]
+  else
+    return "Настроено несколько компьютеров (" .. list_names(list) .. "). Укажите параметр computer — имя компьютера из настроек."
+  end
+  local id, err = submit(prompt, target, { source = "tool", new_session = a.new_session == true })
   if not id then
     return "Не удалось передать запрос Опенкоду: " .. tostring(err)
   end
-  local data = wait_result(id, WAIT_TOOL_MS)
+  local data = wait_result(target, id, WAIT_TOOL_MS)
   if data then
     local st = tostring(data.status or "")
     if st == "done" then
@@ -525,7 +780,7 @@ local function tool_opencode_ask(args)
 end
 
 local function update_status()
-  jarvis.status(configured() and "Готов" or "Укажите адрес и токен сервиса на ПК")
+  jarvis.status(#parse_computers() > 0 and "Готов" or "Добавьте компьютер в настройках плагина")
 end
 
 local function on_event(ev)
@@ -552,7 +807,7 @@ return {
     update_status()
   end,
 
-  configure = function(settings)
+  configure = function()
     stop_polling()
     pending_say = nil
     update_status()
@@ -565,13 +820,17 @@ return {
   tools = {
     {
       name = "opencode_ask",
-      description = "Передаёт вопрос или задачу OpenCode на компьютере пользователя и возвращает ответ. Используйте, когда пользователь просит спросить OpenCode, поручить задачу OpenCode или получить его помощь. Запрос выполняется в отдельной рабочей папке OpenCode; ответ может занять несколько секунд. Если OpenCode не успел ответить за 12 секунд, инструмент вернёт сообщение, что ответ придёт отдельным голосовым сообщением.",
+      description = "Передаёт вопрос или задачу OpenCode на компьютере пользователя и возвращает ответ. Используйте, когда пользователь просит спросить OpenCode, поручить задачу OpenCode или получить его помощь. Если настроено несколько компьютеров, обязательно укажите computer — имя компьютера из настроек. Запрос выполняется в отдельной рабочей папке OpenCode; ответ может занять несколько секунд. Если OpenCode не успел ответить за 12 секунд, инструмент вернёт сообщение, что ответ придёт отдельным голосовым сообщением.",
       parameters = {
         type = "object",
         properties = {
           prompt = {
             type = "string",
             description = "Текст вопроса или задачи для OpenCode",
+          },
+          computer = {
+            type = "string",
+            description = "Имя компьютера из настроек плагина (например, «Робот»). Обязательно, если настроено несколько компьютеров.",
           },
           new_session = {
             type = "boolean",
